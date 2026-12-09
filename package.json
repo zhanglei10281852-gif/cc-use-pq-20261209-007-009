@@ -7,6 +7,8 @@
   "scripts": {
     "build": "node instrument/build.js",
     "test": "npm run build && node --test tests/*.test.js",
-    "acceptance": "npm run build && node bin/acceptance.js"
+    "acceptance": "npm run build && node bin/acceptance.js",
+    "acceptance:009": "npm run build && node bin/workorder-009.js",
+    "test:signoff": "npm run build && node --test tests/signoff.test.js"
   }
 }

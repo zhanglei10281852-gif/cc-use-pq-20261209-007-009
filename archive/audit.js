@@ -1,6 +1,8 @@
 import { opendir, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { readCase, validateCaseId } from './vault.js';
 import { assess } from '../review/assessment.js';
+import { readEnvelopeRecord, WORKORDER_DIR } from '../workorder/records.js';
 
 const MAX_SCAN = 512;
 
@@ -18,12 +20,17 @@ function keyOf(name) {
 async function scan(root) {
   const found = [];
   const other = [];
+  const workorderDirs = [];
   let scanned = 0;
   for await (const item of await opendir(root)) {
     scanned++;
     if (scanned > MAX_SCAN) throw new Error('archive directory exceeds the audit scan limit');
     const id = keyOf(item.name);
     if (item.name.startsWith('.stage-')) continue;
+    if (item.name === WORKORDER_DIR && item.isDirectory()) {
+      workorderDirs.push(item.name);
+      continue;
+    }
     if (id === null || !item.isFile()) {
       other.push({ name: item.name, state: item.isSymbolicLink() ? 'link' : 'unexpected-entry' });
     } else {
@@ -32,7 +39,7 @@ async function scan(root) {
   }
   found.sort();
   other.sort((left, right) => left.name < right.name ? -1 : Number(left.name > right.name));
-  return { found, other };
+  return { found, other, workorderDirs };
 }
 
 function errorState(error) {
@@ -79,15 +86,52 @@ function rollup(rows, other) {
   return totals;
 }
 
+async function auditWorkOrders(root) {
+  const directory = path.join(root, WORKORDER_DIR, 'tickets');
+  let entries;
+  try {
+    entries = await opendir(directory);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const rows = [];
+  for await (const item of entries) {
+    if (!item.isFile() || !item.name.endsWith('.json') || item.name.startsWith('.stage-')) continue;
+    const ticket = item.name.slice(0, -5);
+    try {
+      const envelope = await readEnvelopeRecord(path.join(directory, item.name));
+      const body = envelope.body;
+      if (body?.kind !== 'pulse-ticket-ledger' || body.ticket !== ticket) {
+        throw new Error('ledger identity mismatch');
+      }
+      rows.push({
+        ticket,
+        state: 'verified-ledger',
+        digest: envelope.digest,
+        versions: body.versions.length,
+        signoffs: body.signoffs.length,
+        checks: body.checks.length,
+      });
+    } catch (error) {
+      rows.push({ ticket, state: 'unreadable-ledger', detail: error.message });
+    }
+  }
+  rows.sort((left, right) => left.ticket < right.ticket ? -1 : Number(left.ticket > right.ticket));
+  return rows;
+}
+
 export async function auditArchive(directory) {
   const root = await realpath(directory);
-  const { found, other } = await scan(root);
+  const { found, other, workorderDirs } = await scan(root);
   const cases = [];
   for (const id of found) cases.push(await auditCase(root, id));
+  const workorders = workorderDirs.length ? await auditWorkOrders(root) : [];
   return {
     version: 1,
     cases,
     other,
+    workorders,
     totals: rollup(cases, other),
   };
 }
